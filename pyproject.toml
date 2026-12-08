@@ -1,0 +1,12 @@
+[project]
+name = "diyagent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=1.9.2",
+    "langchain-openai>=1.8.7",
+]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

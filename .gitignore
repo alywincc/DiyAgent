@@ -1,0 +1,23 @@
+# python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# secrets -- never commit the real key
+.env
+.env.*
+!.env.example
+
+# run artifacts
+traces/
+.write-test
+
+# generated diagrams (reproducible from candidate.json)
+.archify/
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
