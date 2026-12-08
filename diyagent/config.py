@@ -42,6 +42,21 @@ def _pick(names: tuple[str, ...], default: str) -> str:
     return default
 
 
+def _flag(names: tuple[str, ...], default: bool) -> bool:
+    raw = _pick(names, "")
+    if not raw:
+        return default
+    return raw.strip().lower() not in {"0", "false", "off", "no", "n", "关"}
+
+
+def _count(names: tuple[str, ...], default: int) -> int:
+    raw = _pick(names, "")
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass(slots=True)
 class Config:
     api_key: str = ""
@@ -52,6 +67,8 @@ class Config:
     max_turns: int = 15
     max_seconds: float = 120.0
     max_tool_result_chars: int = 6000
+    reflect: bool = True
+    max_reflections: int = 1
 
     @classmethod
     def load(cls, cwd: Path | None = None, **overrides: object) -> "Config":
@@ -61,6 +78,8 @@ class Config:
             base_url=_pick(("DIYAGENT_BASE_URL", "BASE_URL"), DEFAULT_BASE_URL),
             model=_pick(("DIYAGENT_MODEL", "MODEL"), DEFAULT_MODEL),
             city=_pick(("DIYAGENT_CITY", "CITY"), DEFAULT_CITY),
+            reflect=_flag(("DIYAGENT_REFLECT",), True),
+            max_reflections=_count(("DIYAGENT_MAX_REFLECTIONS",), 1),
         )
         for key, value in overrides.items():
             if value is not None and hasattr(cfg, key):

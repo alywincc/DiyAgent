@@ -17,6 +17,7 @@ from .core.client import FakeLLM, LLMClient, LangChainChatClient
 from .core.state import AgentState
 from .core.trajectory import Trajectory
 from .loop.react import Approver, LoopLimits, ReActLoop
+from .loop.reflect import LessonStore, ReflectionLimits, Verifier
 from .prompts import SYSTEM_IDENTITY
 from .tools import build_registry
 from .ui.cli import ConsoleRenderer
@@ -41,6 +42,8 @@ FAKE_SCRIPT: list[dict[str, object]] = [
         "SYSTEM_IDENTITY 规定角色和工具纪律，loop_break_prompt 生成打断语，"
         "LOOP_BREAK_FINAL 是判定死循环后的收尾语。"
     },
+    # 这一步是审查员的回答，不是执行者的。脚本按顺序消费，所以它的位置就是调用顺序。
+    {"content": '{"verdict": "pass", "problems": [], "fix": ""}'},
 ]
 
 
@@ -71,6 +74,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", default=None, help="API key，默认读 DIYAGENT_API_KEY")
     parser.add_argument("--trace", default=None, help="把完整轨迹写成 JSON 到这个路径")
     parser.add_argument("--show-reasoning", action="store_true", help="把模型的思考片段也打出来")
+    parser.add_argument("--no-reflect", action="store_true", help="关掉独立审查，第一个答案直接交付")
+    parser.add_argument(
+        "--reflect", dest="reflect_rounds", type=int, default=None, help="最多返工几轮，默认 1"
+    )
+    parser.add_argument("--lessons", default=None, help="教训文件路径，默认 traces/lessons.jsonl")
+    parser.add_argument("--show-verifier", action="store_true", help="把审查员的原始输出也打出来")
     return parser
 
 
@@ -105,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     task = " ".join(args.task).strip()
-    renderer = ConsoleRenderer(show_reasoning=args.show_reasoning)
+    renderer = ConsoleRenderer(show_reasoning=args.show_reasoning, show_verifier=args.show_verifier)
 
     cfg = Config.load(cwd, api_key=args.api_key, base_url=args.base_url, model=args.model, city=args.city)
     city = cfg.city
@@ -141,11 +150,20 @@ def main(argv: list[str] | None = None) -> int:
         max_turns=args.max_turns if args.max_turns is not None else 15,
         max_seconds=args.max_seconds if args.max_seconds is not None else 120.0,
     )
-    tools = build_registry()
-    assembler = ContextAssembler(
-        identity=SYSTEM_IDENTITY.format(cwd=cwd, platform=sys.platform, city=city),
-        tool_specs=tools.specs(),
+    rounds = args.reflect_rounds if args.reflect_rounds is not None else cfg.max_reflections
+    reflect_limits = ReflectionLimits(
+        enabled=(not args.no_reflect) and cfg.reflect,
+        max_reflections=max(0, int(rounds)),
     )
+    lessons_path = Path(args.lessons) if args.lessons else cwd / "traces" / "lessons.jsonl"
+    lessons = LessonStore(lessons_path, max_lessons=reflect_limits.max_lessons)
+
+    tools = build_registry()
+    identity = SYSTEM_IDENTITY.format(cwd=cwd, platform=sys.platform, city=city)
+    identity += lessons.for_prompt()
+    assembler = ContextAssembler(identity=identity, tool_specs=tools.specs())
+    verifier = Verifier(client, reflect_limits) if reflect_limits.enabled else None
+
     trajectory = Trajectory.new(cwd, model=model)
     loop = ReActLoop(
         client=client,
@@ -156,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
         emit=renderer,
         approve=_make_approver(args.yes),
         cwd=cwd,
+        verifier=verifier,
+        reflect=reflect_limits,
+        lessons=lessons,
     )
 
     renderer.banner(task, model, str(cwd))

@@ -34,6 +34,12 @@ def _preview(payload: dict[str, Any]) -> str:
         offset = args.get("offset")
         suffix = f"，从第 {offset} 行" if offset else ""
         return f"{args.get('path', '?')}{suffix}"
+    if name == "edit_file":
+        old = str(args.get("old_string", ""))
+        new = str(args.get("new_string", ""))
+        return f"{args.get('path', '?')}，{len(old)} 字符 → {len(new)} 字符"
+    if name in {"grep", "glob", "web_fetch"}:
+        return _one_line(str(args.get("pattern") or args.get("url") or ""), 70)
     return _one_line(json.dumps(args, ensure_ascii=False), 70)
 
 
@@ -45,10 +51,12 @@ class ConsoleRenderer:
         stream: TextIO | None = None,
         color: bool | None = None,
         show_reasoning: bool = False,
+        show_verifier: bool = False,
     ) -> None:
         self.stream = stream or sys.stdout
         self.color = self.stream.isatty() if color is None else color
         self.show_reasoning = show_reasoning
+        self.show_verifier = show_verifier
         self._line_open = False
 
     # -- painting ----------------------------------------------------------
@@ -78,6 +86,17 @@ class ConsoleRenderer:
         self._write(self._paint("1", f"状态：{state}   轮次：{len(traj.turns)}   tokens：in {usage['in']} / out {usage['out']}"))
         if touched:
             self._write(self._paint("2", f"改动文件：{', '.join(touched)}"))
+        passed = failed = 0
+        for record in traj.turns:
+            for event in getattr(record, "events", []):
+                data = event if isinstance(event, dict) else event.to_dict()
+                if data.get("type") == "verify_result":
+                    if data.get("passed"):
+                        passed += 1
+                    else:
+                        failed += 1
+        if passed or failed:
+            self._write(self._paint("2", f"审查：通过 {passed} 次，未通过 {failed} 次"))
         if traj.final_answer:
             self._write()
             self._write(self._paint("1", "最终回答："))
@@ -117,6 +136,46 @@ class ConsoleRenderer:
             args = payload.get("arguments") or {}
             detail = _one_line(args.get("path") or args.get("command") or json.dumps(args, ensure_ascii=False), 90)
             self._write(self._paint("33", f"  ⚠ 需要确认：{tool}  {detail}"))
+            return
+
+        if kind == "verify_start":
+            self._close_line()
+            self._write(
+                self._paint(
+                    "35",
+                    f"  ⌕ 审查 · 第 {payload.get('retry', 1)} 次 · 核对产物 {payload.get('artifacts', 0)} 项",
+                )
+            )
+            return
+
+        if kind == "verify_delta":
+            if self.show_verifier:
+                self._write(self._paint("2", str(payload.get("text", ""))), end="")
+            return
+
+        if kind == "verify_result":
+            self._close_line()
+            passed = bool(payload.get("passed"))
+            degraded = bool(payload.get("degraded"))
+            artifacts = payload.get("artifacts", 0)
+            if degraded:
+                self._write(self._paint("33", "  ⌕ ! 审查器不可用，按通过放行（fail-open）"))
+            elif passed:
+                self._write(self._paint("32", f"  ⌕ ✓ 审查通过 · 核对产物 {artifacts} 项"))
+            else:
+                self._write(self._paint("31", f"  ⌕ ✗ 审查未通过 · 核对产物 {artifacts} 项"))
+            for problem in payload.get("problems") or []:
+                self._write(self._paint("31", f"      · {_one_line(str(problem), 130)}"))
+            fix = str(payload.get("fix") or "")
+            if not passed and fix:
+                self._write(self._paint("33", f"      ↻ 返工要求：{_one_line(fix, 140)}"))
+            if payload.get("exhausted") and not passed:
+                self._write(self._paint("31", "      ! 返工额度用完，答案按原样交付，上面这些没修"))
+            return
+
+        if kind == "lesson_recorded":
+            self._close_line()
+            self._write(self._paint("35", f"  ✎ 教训入库：{_one_line(str(payload.get('lesson', '')), 120)}"))
             return
 
         if kind == "turn_end":

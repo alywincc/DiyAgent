@@ -8,6 +8,8 @@
   5. 同一个失败调用反复重试 -> 判定死循环并收尾
   6. 轮次上限
   7. 轨迹能落盘、能读回
+  8. 审查只看产物：一次过审、打回返工、额度用完、审查器坏了就放行
+  9. 教训入库并去重
 """
 
 from __future__ import annotations
@@ -36,6 +38,14 @@ from diyagent.core.state import AgentState, InvalidTransition, StateMachine
 from diyagent.core.tool import ToolContext
 from diyagent.core.trajectory import Trajectory
 from diyagent.loop.react import LoopLimits, ReActLoop
+from diyagent.loop.reflect import (
+    LessonStore,
+    ReflectionLimits,
+    Verdict,
+    Verifier,
+    collect_artifacts,
+    parse_verdict,
+)
 from diyagent.prompts import LOOP_BREAK_FINAL
 from diyagent.tools import build_registry
 
@@ -67,12 +77,16 @@ def _loop(
     *,
     limits: LoopLimits | None = None,
     approve: Any = None,
+    reflect: ReflectionLimits | None = None,
+    lessons: LessonStore | None = None,
 ) -> tuple[ReActLoop, Trajectory, list[Event]]:
     events: list[Event] = []
     tools = build_registry()
     trajectory = Trajectory.new(cwd=cwd, model="fake")
+    client = FakeLLM(script)
+    verifier = Verifier(client, reflect) if reflect is not None else None
     loop = ReActLoop(
-        client=FakeLLM(script),
+        client=client,
         tools=tools,
         assembler=ContextAssembler(identity="你是测试用的 agent。", tool_specs=tools.specs()),
         trajectory=trajectory,
@@ -80,6 +94,9 @@ def _loop(
         emit=events.append,
         approve=approve,
         cwd=cwd,
+        verifier=verifier,
+        reflect=reflect,
+        lessons=lessons,
     )
     return loop, trajectory, events
 
@@ -331,6 +348,162 @@ def case_registry_shape() -> None:
     assert all(spec.get("type") == "function" for spec in specs), specs[0]
 
 
+# -- 11. S5 审查：状态边 ---------------------------------------------------
+def case_reflect_states() -> None:
+    sm = StateMachine()
+    sm.to(AgentState.THINKING)
+    sm.to(AgentState.REFLECTING)
+    sm.to(AgentState.THINKING)
+    sm.to(AgentState.REFLECTING)
+    sm.to(AgentState.DONE)
+    assert sm.terminal
+
+    probe = StateMachine(state=AgentState.REFLECTING)
+    try:
+        probe.to(AgentState.ACTING)
+    except InvalidTransition:
+        pass
+    else:
+        raise AssertionError("reflecting 直接进 acting 居然被允许了")
+
+
+def case_verdict_parsing() -> None:
+    assert parse_verdict("") is None
+    assert parse_verdict("我觉得挺好，不用改") is None
+    assert parse_verdict("{broken json") is None
+
+    fenced = parse_verdict('```json\n{"verdict":"fail","problems":["a","b","c","d"],"fix":"f"}\n```')
+    assert fenced is not None and fenced.passed is False, fenced
+    assert fenced.problems == ["a", "b", "c"], fenced.problems
+    assert fenced.fix_instructions == "f"
+
+    legacy = parse_verdict('{"pass": true}')
+    assert legacy is not None and legacy.passed is True, legacy
+
+    silent = parse_verdict('{"verdict": "fail"}')
+    assert silent is not None and silent.problems, "判 fail 却没给问题，必须补一条兜底"
+
+
+def case_artifacts_from_disk() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        (cwd / "out.txt").write_text("真实内容\n", encoding="utf-8")
+        trajectory = Trajectory.new(cwd=cwd, model="fake")
+        trajectory.begin_turn(1)
+        trajectory.add_files(["out.txt", "gone.txt"])
+        artifacts = collect_artifacts(trajectory, cwd, ReflectionLimits())
+        sources = [item.source for item in artifacts]
+        assert any("out.txt" in source for source in sources), sources
+        assert any("gone.txt" in source and item.ok is False for item, source in zip(artifacts, sources)), sources
+        first = next(item for item in artifacts if "out.txt" in item.source)
+        assert "真实内容" in first.content, "产物必须来自磁盘，而不是模型的自我汇报"
+
+
+def case_reflect_passes_first_time() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        piece = json.dumps({"verdict": "pass", "problems": [], "fix": ""})
+        loop, trajectory, events = _loop(
+            [{"content": "读完了，就三样东西。"}, {"content": piece}],
+            cwd,
+            reflect=ReflectionLimits(max_reflections=1),
+        )
+        answer = loop.run("说说 prompts.py 里写了什么")
+        assert answer == "读完了，就三样东西。", answer
+        assert trajectory.final_reason == "final", trajectory.final_reason
+        results = [event.payload for event in events if event.type == "verify_result"]
+        assert len(results) == 1 and results[0]["passed"] is True, results
+        assert ("thinking", "reflecting") in loop.sm.history, loop.sm.history
+        assert ("reflecting", "done") in loop.sm.history, loop.sm.history
+
+
+def case_reflect_revises_then_passes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        lessons = LessonStore(cwd / "traces" / "lessons.jsonl", max_lessons=3)
+        fail = json.dumps(
+            {"verdict": "fail", "problems": ["README.md 第 2 行还是旧内容"], "fix": "把第 2 行改掉再跑测试"},
+            ensure_ascii=False,
+        )
+        piece = json.dumps({"verdict": "pass", "problems": [], "fix": ""})
+        loop, trajectory, events = _loop(
+            [
+                {"content": "我改好了。"},
+                {"content": fail},
+                {"content": "改完并且跑过测试，exit_code 0。"},
+                {"content": piece},
+            ],
+            cwd,
+            reflect=ReflectionLimits(max_reflections=1),
+            lessons=lessons,
+        )
+        answer = loop.run("把 README 的错别字改掉")
+        assert answer == "改完并且跑过测试，exit_code 0。", answer
+        assert trajectory.final_reason == "final", trajectory.final_reason
+        results = [event.payload for event in events if event.type == "verify_result"]
+        assert [item["passed"] for item in results] == [False, True], results
+        assert ("reflecting", "thinking") in loop.sm.history, "返工必须回到 thinking"
+        recorded = [event for event in events if event.type == "lesson_recorded"]
+        assert recorded, "没通过却没记教训"
+        assert lessons.for_prompt().strip(), "教训没进得了下一次的 prompt"
+
+
+def case_reflect_exhausted_keeps_answer() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        bad = json.dumps({"verdict": "fail", "problems": ["还是没说清"], "fix": "再查一遍"}, ensure_ascii=False)
+        loop, trajectory, events = _loop(
+            [{"content": "版本一。"}, {"content": bad}, {"content": "版本二。"}, {"content": bad}],
+            cwd,
+            reflect=ReflectionLimits(max_reflections=1),
+        )
+        answer = loop.run("做点什么")
+        assert answer == "版本二。", answer
+        assert trajectory.final_reason == "verify_exhausted", trajectory.final_reason
+        assert loop.sm.state is AgentState.DONE
+        last = [event.payload for event in events if event.type == "verify_result"][-1]
+        assert last["exhausted"] is True, last
+
+
+def case_reflect_fail_open() -> None:
+    limits = ReflectionLimits(max_reflections=1, fail_open=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        loop, trajectory, events = _loop(
+            [{"content": "我的答案。"}, {"error": "verifier down"}], Path(tmp), reflect=limits
+        )
+        answer = loop.run("任务")
+        assert answer == "我的答案。", answer
+        assert trajectory.final_reason == "final"
+        result = [event.payload for event in events if event.type == "verify_result"][-1]
+        assert result["degraded"] is True and result["passed"] is True, result
+
+    with tempfile.TemporaryDirectory() as tmp:
+        loop, trajectory, events = _loop(
+            [{"content": "还是我的答案。"}, {"content": "我觉得挺好"}], Path(tmp), reflect=limits
+        )
+        loop.run("任务")
+        assert trajectory.final_reason == "final", "解析失败时也要放行"
+        result = [event.payload for event in events if event.type == "verify_result"][-1]
+        assert result["degraded"] is True, result
+
+
+def case_lessons_store() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "lessons.jsonl"
+        store = LessonStore(path, max_lessons=2)
+        verdict = Verdict(passed=False, problems=["README.md 第 2 行没改"], fix_instructions="改掉")
+        lesson = store.add("把错别字改掉", verdict)
+        assert lesson and path.is_file(), "教训没落盘"
+        assert store.add("把错别字改掉", verdict) == "", "同一条教训不该重复入库"
+        assert store.for_prompt().strip(), store.for_prompt()
+
+        fresh = LessonStore(path, max_lessons=2)
+        prompt = fresh.for_prompt()
+        assert lesson in prompt, prompt
+        assert store.add("通过的任务", Verdict(passed=True)) == "", "通过的任务不该记教训"
+
+
 CASES = [
     ("状态机拒绝非法迁移", case_state_machine),
     ("工具错误变成观察", case_tool_errors_are_observations),
@@ -346,11 +519,19 @@ CASES = [
     ("glob / grep 搜寻", case_search_tools),
     ("web_fetch 护栏", case_web_fetch_guards),
     ("工具注册表形状", case_registry_shape),
+    ("审查的状态边", case_reflect_states),
+    ("判定 JSON 的宽容度", case_verdict_parsing),
+    ("产物来自磁盘", case_artifacts_from_disk),
+    ("一次过审即交付", case_reflect_passes_first_time),
+    ("打回后返工再过审", case_reflect_revises_then_passes),
+    ("返工额度用完仍交付", case_reflect_exhausted_keeps_answer),
+    ("审查器坏了就放行", case_reflect_fail_open),
+    ("教训入库去重", case_lessons_store),
 ]
 
 
 def main() -> int:
-    print(f"python {sys.version.split()[0]} · S1 ReAct 验收")
+    print(f"python {sys.version.split()[0]} · ReAct + 审查 验收")
     for name, fn in CASES:
         run_case(name, fn)
     print()

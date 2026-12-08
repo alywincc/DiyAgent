@@ -26,7 +26,8 @@ from ..core.events import Event, EventSink
 from ..core.state import AgentState, StateMachine
 from ..core.tool import Tool, ToolContext, ToolRegistry, ToolResult
 from ..core.trajectory import Trajectory
-from ..prompts import LOOP_BREAK_FINAL, loop_break_prompt
+from ..prompts import LOOP_BREAK_FINAL, loop_break_prompt, revision_prompt
+from .reflect import LessonStore, ReflectionLimits, Verdict, Verifier, collect_artifacts
 
 
 @dataclass(slots=True)
@@ -53,6 +54,9 @@ class ReActLoop:
         emit: EventSink | None = None,
         approve: Approver | None = None,
         cwd: Path | None = None,
+        verifier: Verifier | None = None,
+        reflect: ReflectionLimits | None = None,
+        lessons: LessonStore | None = None,
     ) -> None:
         self.client = client
         self.tools = tools
@@ -63,6 +67,11 @@ class ReActLoop:
         self.cwd = (cwd or Path.cwd()).resolve()
         self._sink = emit
         self._approve = approve
+        self.verifier = verifier
+        self.reflect = reflect or ReflectionLimits()
+        self.lessons = lessons
+        if verifier is not None:
+            verifier.bind(self._emit)
 
     # -- public ------------------------------------------------------------
     def run(self, task: str) -> str:
@@ -70,6 +79,7 @@ class ReActLoop:
         history: list[dict[str, Any]] = [{"role": "user", "content": task}]
         failure_streaks: dict[str, int] = {}
         strikes = 0
+        revisions = 0
         started = time.monotonic()
 
         self.sm.to(AgentState.THINKING)
@@ -125,7 +135,24 @@ class ReActLoop:
             self.traj.add_usage(context.budget.get("total_tokens", 0), self.client.count_tokens(content))
 
             if not calls:
-                return self._finish("final", content, AgentState.DONE)
+                verdict = self._verify(task, content, turn, revisions)
+                if verdict is None or verdict.passed:
+                    return self._finish("final", content, AgentState.DONE)
+
+                lesson = self._record_lesson(task, verdict)
+                if revisions >= self.reflect.max_reflections:
+                    # Out of rework budget: hand the answer over as-is, flagged, not hidden.
+                    return self._finish("verify_exhausted", content, AgentState.DONE)
+
+                revisions += 1
+                self._ensure(AgentState.THINKING)
+                history.append(
+                    {
+                        "role": "user",
+                        "content": revision_prompt(verdict, revisions, self.reflect.max_reflections, lesson),
+                    }
+                )
+                continue
 
             # ---- act -----------------------------------------------------
             triggered: list[str] = []
@@ -227,6 +254,47 @@ class ReActLoop:
                 },
             )
         )
+
+    def _verify(self, task: str, answer: str, turn: int, retry: int) -> Verdict | None:
+        """None means "no verification happened" (disabled or no verifier wired)."""
+        if self.verifier is None or not self.reflect.enabled:
+            return None
+
+        artifacts = collect_artifacts(self.traj, self.cwd, self.reflect)
+        self.sm.to(AgentState.REFLECTING)
+        self._emit(
+            Event(
+                "verify_start",
+                turn,
+                {"retry": retry + 1, "max": self.reflect.max_reflections + 1, "artifacts": len(artifacts)},
+            )
+        )
+        verdict = self.verifier.check(task=task, answer=answer, artifacts=artifacts, turn=turn)
+        self.traj.add_usage(verdict.tokens_in, verdict.tokens_out)
+        self._emit(
+            Event(
+                "verify_result",
+                turn,
+                {
+                    "passed": verdict.passed,
+                    "problems": list(verdict.problems),
+                    "fix": verdict.fix_instructions,
+                    "degraded": verdict.degraded,
+                    "artifacts": len(artifacts),
+                    "retry": retry,
+                    "exhausted": (not verdict.passed) and retry >= self.reflect.max_reflections,
+                },
+            )
+        )
+        return verdict
+
+    def _record_lesson(self, task: str, verdict: Verdict) -> str:
+        if self.lessons is None:
+            return ""
+        lesson = self.lessons.add(task, verdict)
+        if lesson:
+            self._emit(Event("lesson_recorded", self._turn_number(), {"lesson": lesson}))
+        return lesson
 
     def _finish(self, reason: str, answer: str, final_state: AgentState) -> str:
         self.sm.try_to(final_state)

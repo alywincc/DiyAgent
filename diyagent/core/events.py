@@ -19,6 +19,10 @@ EVENT_TYPES: tuple[str, ...] = (
     "tool_call",        # {"id", "name", "arguments": str}  模型要求的调用
     "tool_result",      # {"id", "name", "ok", "content", "duration_ms"}
     "approval_request", # {"id", "tool", "arguments"}       需要人点头
+    "verify_start",     # {"retry", "max", "artifacts"}     S5 审查开始
+    "verify_delta",     # {"text": str}                     审查员的流式输出
+    "verify_result",    # {"passed", "problems", "fix", "degraded", "exhausted"}
+    "lesson_recorded",  # {"lesson": str}                    教训入库
     "plan_update",      # {"steps": [...]}                  S6 之前不会出现
     "turn_end",         # {"reason", "answer", "state", "usage"}
     "turn_abort",       # {"reason", "resume_point"}
